@@ -128,6 +128,8 @@ label{display:block;font-family:var(--block);font-size:11px;letter-spacing:.08em
 .msg.me .who{color:var(--pink-soft)}
 .msg .tools{display:flex;gap:6px;margin-top:8px}
 .chip{font-family:var(--ja);font-size:12px;border:0;border-radius:999px;padding:5px 10px;cursor:pointer;background:#f3e8d6;color:var(--purple)}
+.chip.del{--del:#a8432e;background:transparent;color:var(--del);box-shadow:inset 0 0 0 1px currentColor;padding:5px 12px;min-height:32px;min-width:32px}
+.chip.del:hover,.chip.del:focus-visible{background:var(--del);color:#fff}
 .msg.me .chip{background:rgba(255,255,255,.22);color:#fff}
 .msg .jp{display:none;font-family:var(--ja);font-size:14px;color:var(--ink-soft);margin-top:6px;border-top:1px dashed #e4d6bf;padding-top:6px}
 .msg.showja .jp{display:block}
@@ -681,7 +683,18 @@ if(!store.get('claudeMove',false)){
   store.set('settings',settings);store.set('claudeMove',true);
 }
 let phrasesText=store.get('phrases',DEFAULT_PHRASES);
-let notebook=store.get('notebook',[]);
+// Always an array, even if storage holds something malformed (e.g. from a bad backup).
+function loadNb(){
+  const v=store.get('notebook',[]);
+  if(!Array.isArray(v))return [];
+  return v.filter(n=>n&&typeof n==='object'&&!Array.isArray(n)).map(n=>{
+    const pts=Array.isArray(n.points)?n.points.filter(p=>p&&typeof p==='object'):[];
+    return {...n,points:pts};
+  });
+}
+// Read-modify-write against storage so changes made in other tabs are not overwritten.
+function updateNb(fn){const nb=loadNb();const r=fn(nb);notebook=nb.slice(0,500);store.set('notebook',notebook);return r}
+let notebook=loadNb();
 let profile=store.get('profile','');
 let chapterCount=store.get('chapters',0);
 let cur=null; // {phrase,note,history:[{role,text}]}
@@ -1256,8 +1269,7 @@ function addCorrection(r,said,before){
   if(before)$('#log').insertBefore(c,before);else $('#log').appendChild(c);
   scrollDown();
   if(!good||(nat&&!sameWords(nat,fixed))){
-    notebook.unshift({at:new Date().toISOString(),phrase:cur.phrase,said,corrected:good?'':fixed,points:good?[]:pts,natural:nat});
-    notebook=notebook.slice(0,500);store.set('notebook',notebook);
+    updateNb(nb=>{nb.unshift({at:new Date().toISOString(),phrase:cur.phrase,said,corrected:good?'':fixed,points:good?[]:pts,natural:nat})});
   }
 }
 function renderNotebook(){
@@ -1269,7 +1281,7 @@ function renderNotebook(){
       it.appendChild(el('div','nb-date',new Date(n.at).toLocaleDateString('ja-JP')+' · '+(n.phrase||'Ask Margo')));
       if(n.q)it.appendChild(el('div','nb-q',n.q.length>60?n.q.slice(0,60)+'…':n.q));
       it.appendChild(el('div','fixed',n.en));
-      const b=el('button','chip','▶');b.onclick=()=>speak(n.en);it.append(b,' ',askChip(n.en));
+      const b=el('button','chip','▶');b.onclick=()=>speak(n.en);it.append(b,' ',askChip(n.en),' ',nbDelChip(n));
       box.appendChild(it);return;
     }
     it.appendChild(el('div','nb-date',new Date(n.at).toLocaleDateString('ja-JP')+' · '+n.phrase));
@@ -1277,10 +1289,38 @@ function renderNotebook(){
     if(n.corrected)it.appendChild(el('div','fixed',n.corrected));
     (n.points||[]).forEach(p=>{const d=el('div','pt');d.append(el('span','r',p.wrong+' → '+p.right));d.appendChild(el('span','why',p.why_ja));it.appendChild(d)});
     if(n.natural){const d=el('div','pt ja','自然な言い方: ');d.appendChild(el('span','r',n.natural));it.appendChild(d)}
-    const b=el('button','chip','▶');b.onclick=()=>speak(n.corrected||n.natural);it.append(b,' ',askChip(n.corrected||n.natural||n.said));
+    const b=el('button','chip','▶');b.onclick=()=>speak(n.corrected||n.natural);it.append(b,' ',askChip(n.corrected||n.natural||n.said),' ',nbDelChip(n));
     box.appendChild(it);
   });
 }
+// Identify a note by content, not position, so it still matches after the list is reloaded or shifted.
+const nbKey=n=>[n.at,n.kind,n.en,n.said].map(v=>String(v??'')).join('\u0000');
+function nbDelChip(n){
+  const t=String(n.en||n.corrected||n.natural||n.said||'').slice(0,40);
+  const d=el('button','chip del','×');d.type='button';d.title='このメモを消す';d.setAttribute('aria-label',`「${t}」を消す`);
+  d.onclick=()=>{
+    if(!confirm(`「${t}」を消しますか？`))return;
+    const k=nbKey(n);
+    const j=updateNb(nb=>{const i=nb.findIndex(x=>nbKey(x)===k);if(i>=0)nb.splice(i,1);return i});
+    renderNotebook();
+    if(j<0)toast('このメモは既に削除されています');
+    const dels=document.querySelectorAll('#nbList .chip.del');
+    (dels[Math.max(j,0)]||dels[dels.length-1]||$('#clearNb')).focus();
+  };
+  return d;
+}
+// Keep this tab in step when another tab changes the notebook (key null = storage cleared).
+addEventListener('storage',e=>{
+  if(e.key!==null&&e.key!=='sol_notebook')return;
+  notebook=loadNb();
+  if(!$('#notebook').classList.contains('on'))return;
+  // Keep keyboard focus on the same position in the list after redrawing.
+  const a=document.activeElement,box=$('#nbList');
+  const sel=a&&box.contains(a)?(a.classList.contains('del')?'.chip.del':'button'):null;
+  const idx=sel?[...box.querySelectorAll(sel)].indexOf(a):-1;
+  renderNotebook();
+  if(idx>=0){const bs=box.querySelectorAll(sel);(bs[idx]||bs[bs.length-1]||$('#clearNb')).focus()}
+});
 $('#clearNb').onclick=()=>{if(confirm('Notebook を空にしますか？')){notebook=[];store.set('notebook',notebook);renderNotebook()}};
 
 /* ---------- hints ---------- */
@@ -1337,9 +1377,10 @@ function askAbout(text){
 }
 const isSaved=en=>notebook.some(n=>n.kind==='saved'&&n.en===en);
 function saveToNotebook(en,q,source='Ask Margo'){
-  if(isSaved(en))return false;
-  notebook.unshift({at:new Date().toISOString(),kind:'saved',phrase:source,en,q:q||''});
-  notebook=notebook.slice(0,500);store.set('notebook',notebook);return true;
+  return updateNb(nb=>{
+    if(nb.some(n=>n.kind==='saved'&&n.en===en))return false;
+    nb.unshift({at:new Date().toISOString(),kind:'saved',phrase:source,en,q:q||''});return true;
+  });
 }
 function renderAnswer(box,text,q){
   // Lines starting with "» " are English example sentences: tap to hear, + to keep in the Notebook.
