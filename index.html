@@ -581,6 +581,10 @@ body.resizing .ask{transition:none}
         <option>Puck</option><option>Charon</option><option>Fenrir</option><option>Orus</option>
       </select>
 
+      <label for="browserVoice">Browser voice（端末の声）</label>
+      <select id="browserVoice"><option value="">自動（いちばん自然な声）</option></select>
+      <div class="muted ja" id="browserVoiceHint" style="margin-top:6px"></div>
+
       <label><input type="checkbox" id="slow" style="width:auto;margin-right:6px">Speak slowly</label>
       <label><input type="checkbox" id="autoJa" style="width:auto;margin-right:6px">Always show Japanese translation</label>
 
@@ -651,7 +655,7 @@ That makes sense. | なるほど、納得です
 I was wondering if ... | 〜していただけないかと思って
 Can you recommend a good book? | おすすめの本はありますか？`;
 const DEFAULT_SETTINGS={apiKey:'',claudeKey:'',level:'intermediate (CEFR B1)',chatModel:'claude-haiku-5-5',chatFallback:'gemini-3.8-flash',speed:'fast',ttsMode:'browser',
-  ttsModel:'gemini-3.8-flash-lite-tts',voice:'Kore',slow:false,autoJa:false,
+  ttsModel:'gemini-3.8-flash-lite-tts',voice:'Kore',browserVoice:'',slow:false,autoJa:false,
   register:'polite',gender:'woman',age:'in her/his 30s',persona:'品があって感じのいい人'};
 const REGISTERS={
   polite:{ja:'初対面・お店',en:'polite and friendly, for meeting someone for the first time or talking with staff at shops, cafés, hotels and restaurants. Courteous but warm, never stiff or overly formal',
@@ -730,6 +734,7 @@ function showTab(id){
   document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));
   $('#dock').style.display=(id==='talk'&&cur)?'block':'none';
   if(id==='notebook')renderNotebook();
+  if(id==='settings')renderBrowserVoices();
   if(id==='lines'&&!lnCur)renderLnList();
   if(id==='quick'&&qk&&$('#qk-menu').style.display==='none')setScene(qk.scene);else setScene(null);
   scrollTo({top:0});
@@ -813,6 +818,9 @@ $('#saveSettings').onclick=()=>{
   for(const k of FORM_KEYS)settings[k]=$('#'+k).value.trim();
   renderStyleChip();
   settings.chatModel=settings.chatModel||DEFAULT_SETTINGS.chatModel;settings.ttsModel=settings.ttsModel||DEFAULT_SETTINGS.ttsModel;
+  // Keep a saved voice that isn't listed here (list not loaded yet, or a backup from another device).
+  const bv=$('#browserVoice');
+  if(bv.value||[...bv.options].some(o=>o.value===settings.browserVoice))settings.browserVoice=bv.value;
   settings.slow=$('#slow').checked;settings.autoJa=$('#autoJa').checked;store.set('settings',settings);toast('設定を保存しました');
 };
 function renderStyleChip(){
@@ -1555,21 +1563,45 @@ function b64ToBytes(b64){const s=atob(b64),u=new Uint8Array(s.length);for(let i=
 let audioCtx=null,curSource=null,curEl=null;
 const ttsCache=new Map();
 function getCtx(){if(!audioCtx){const AC=window.AudioContext||window.webkitAudioContext;audioCtx=new AC()}return audioCtx}
-function unlockAudio(){try{const c=getCtx();if(c.state==='suspended')c.resume()}catch(e){}}
+function unlockAudio(){
+  // 'playback' lets iPhone play speech even with the silent switch on (iOS 17+).
+  try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
+  try{const c=getCtx();if(c.state==='suspended')c.resume()}catch(e){}
+  primeSpeech();
+}
+// iOS only lets a page use the browser voice after it has spoken once inside a tap.
+// AI replies arrive after an await, so speak a silent utterance on a tap to unlock it.
+// Marked done only once it actually played, so a tap iOS didn't count gets another try.
+let speechPrimed=false;
+function primeSpeech(){
+  if(speechPrimed||!window.speechSynthesis)return;
+  try{
+    if(speechSynthesis.speaking||speechSynthesis.pending)return;
+    const u=new SpeechSynthesisUtterance('.');u.volume=0;
+    u.onstart=u.onend=()=>{speechPrimed=true};
+    speechSynthesis.speak(u);
+  }catch(e){}
+}
+document.addEventListener('click',primeSpeech,{capture:true,passive:true});
+// Returns true if speech had to be cancelled.
 function stopSpeaking(){
   try{curSource&&curSource.stop()}catch(e){}curSource=null;
-  try{speechSynthesis.cancel()}catch(e){}
+  let cut=false;
+  try{if(speechSynthesis.speaking||speechSynthesis.pending){speechSynthesis.cancel();cut=true}}catch(e){}
   if(curEl){curEl.classList.remove('speaking');curEl=null}
+  return cut;
 }
 async function speak(text,bubble){
   if(!text||settings.ttsMode==='off')return;
-  stopSpeaking();
+  const cut=stopSpeaking();
+  const slow=settings.slow; // speakSlow sets this only during this call, so keep it for later playback
   if(bubble){curEl=bubble;bubble.classList.add('speaking')}
   const done=()=>{if(bubble)bubble.classList.remove('speaking')};
   if(settings.ttsMode==='gemini'){
     try{await speakGemini(text,done);return}catch(e){console.warn('Gemini TTS failed, using browser voice',e);toast('Gemini音声が使えなかったのでブラウザ音声で再生します')}
   }
-  speakBrowser(text,done);
+  // Safari can drop a speak() that comes right after cancel(), so give it a moment.
+  if(cut)setTimeout(()=>speakBrowser(text,done,false,slow),60);else speakBrowser(text,done,false,slow);
 }
 // Returns the cached (or in-flight) Gemini audio for text. silent=true skips the waiting indicator (used for prefetch).
 function ttsAudio(text,silent){
@@ -1612,12 +1644,56 @@ async function speakGemini(text,done){
   src.onended=()=>{if(curSource===src)curSource=null;done()};
   curSource=src;src.start();
 }
-function speakBrowser(text,done){
+// Browser voices vary a lot in quality. Rank them so the most human-sounding English voice is used.
+const NOVELTY_VOICES=/\b(Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Wobble|Zarvox|Junior|Ralph|Fred|Kathy|Eddy|Flo|Grandma|Grandpa|Reed|Rocko|Sandy|Shelley|eSpeak)\b/i;
+// Japanese macOS shows some joke voices by localized name.
+const NOVELTY_VOICES_JA=/^(ささやき声|オルガン|スーパースター|トリノイド|ベル|道化|震え|バブル|ボイン|チェロ)$/;
+const GOOD_VOICES=/\b(Ava|Zoe|Evan|Nathan|Samantha|Allison|Susan|Serena|Karen|Daniel|Kate|Jenny|Aria|Emma|Brian|Andrew|Michelle|Libby|Sonia|Moira|Tessa)\b/i;
+function voiceScore(v){
+  const n=v.name,all=n+' '+(v.voiceURI||''); // iOS puts premium/enhanced/compact only in voiceURI
+  if(NOVELTY_VOICES.test(n)||NOVELTY_VOICES_JA.test(n)||/eloquence|novelty/i.test(all))return -100;
+  let s=0;
+  if(/natural|neural/i.test(n))s+=60;              // Edge / Windows online voices
+  if(/premium|プレミアム/i.test(all))s+=50;         // macOS / iOS downloadable voices
+  if(/enhanced|拡張/i.test(all))s+=40;
+  if(/compact/i.test(all))s-=10;
+  if(/^Google /.test(n))s+=12;                     // natural-ish, but online only and may cut off long text
+  if(GOOD_VOICES.test(n))s+=15;
+  if(/^en[-_]US/i.test(v.lang))s+=12;else if(/^en[-_]GB/i.test(v.lang))s+=10; // learners usually want US/UK English
+  return s;
+}
+function englishVoices(){
+  try{return speechSynthesis.getVoices().filter(v=>/^en([-_]|$)/i.test(v.lang)&&voiceScore(v)>-100).sort((a,b)=>voiceScore(b)-voiceScore(a))}catch(e){return []}
+}
+function pickBrowserVoice(){const vs=englishVoices();return vs.find(v=>v.voiceURI===settings.browserVoice)||vs[0]}
+function renderBrowserVoices(){
+  const sel=$('#browserVoice'),hint=$('#browserVoiceHint');if(!sel)return;
+  const vs=englishVoices(),best=vs[0];
+  const want=sel.options.length>1?sel.value:settings.browserVoice; // keep an unsaved choice across re-renders
+  sel.innerHTML='';
+  sel.appendChild(el('option','',best?`自動（今は ${best.name}）`:'自動（いちばん自然な声）')).value='';
+  vs.forEach(v=>{const o=el('option','',`${voiceScore(v)>=40?'★ ':''}${v.name} (${v.lang})`);o.value=v.voiceURI;sel.appendChild(o)});
+  sel.value=vs.some(v=>v.voiceURI===want)?want:'';
+  hint.textContent=!best?''
+    :voiceScore(best)>=40?'★ は特に自然な声です。'
+    :'もっと人間らしい声にするには、端末に高品質な英語の声を追加してください。Mac: システム設定 → アクセシビリティ → 読み上げコンテンツ → システムの声 → 声を管理 で「Ava（プレミアム）」など。iPhone: 設定 → アクセシビリティ → 読み上げコンテンツ → 声 → 英語。追加したら、ブラウザ（ホーム画面のアプリ）を一度終了して開き直すと選べます。';
+}
+try{speechSynthesis.addEventListener('voiceschanged',renderBrowserVoices)}catch(e){}
+renderBrowserVoices();
+// avoidRemote: retry with an on-device voice when an online voice fails (e.g. offline).
+function speakBrowser(text,done,avoidRemote,slow=settings.slow){
   try{
-    const u=new SpeechSynthesisUtterance(text);u.lang='en-US';u.rate=settings.slow?0.82:0.98;
-    const vs=speechSynthesis.getVoices().filter(v=>/^en(-|_)(US|GB)/i.test(v.lang));
-    const pick=vs.find(v=>/Samantha|Ava|Google US English|Karen|Serena/i.test(v.name))||vs[0];if(pick)u.voice=pick;
-    u.onend=done;u.onerror=done;speechSynthesis.speak(u);
+    let pick=pickBrowserVoice();
+    if(avoidRemote&&pick&&!pick.localService)pick=englishVoices().find(v=>v.localService);
+    const u=new SpeechSynthesisUtterance(text);u.rate=slow?0.85:1;
+    u.lang=(pick?pick.lang:'en-US').replace('_','-');if(pick)u.voice=pick;
+    u.onend=done;
+    u.onerror=e=>{
+      if(!avoidRemote&&pick&&!pick.localService&&!/interrupted|canceled/.test(e.error||''))speakBrowser(text,done,true,slow);
+      else done();
+    };
+    speechSynthesis.speak(u);
+    if(speechSynthesis.paused)speechSynthesis.resume(); // iOS can leave it paused after the app was in the background
   }catch(e){done()}
 }
 
